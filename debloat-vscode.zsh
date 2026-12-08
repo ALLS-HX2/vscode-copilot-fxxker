@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 #
 # debloat-vscode.zsh - remove Copilot / Agent / AI payloads from a packaged
-# VS Code (Insiders) macOS app bundle.
+# VS Code (Insiders/stable) macOS app bundle.
 #
 # The script is conservative by default: it only removes files that are
 # dedicated to Copilot / Agent / AI features.  It never rewrites
@@ -10,6 +10,16 @@
 #
 # Default is a dry run.  Pass --apply to modify files.  Use --backup DIR to
 # keep a restore copy outside the app bundle.
+#
+# After --apply the app is ad-hoc signed by default, otherwise macOS usually
+# refuses to launch the modified bundle.  Ad-hoc signing invalidates the
+# vendor signature and can break VS Code auto-update; pass --no-resign if you
+# plan to sign it yourself or prefer to leave it unsigned.
+#
+# --update first updates the app (Insider -> official direct download,
+# stable -> Homebrew standard cask), then debloats the fresh install.  It
+# implies --apply unless --dry-run is also given, so this script can serve as
+# the update path when the vendor auto-updater is broken by ad-hoc signing.
 #
 # Tested with zsh 5.9 and python3 3.13 on a VS Code Insiders 1.150 package.
 #
@@ -22,9 +32,19 @@ typeset -g APPLY=0
 typeset -g AGGRESSIVE=0
 typeset -g PRUNE_CSS=0
 typeset -g PATCH_PRODUCT=1
-typeset -g RESIGN=0
+typeset -g RESIGN=1
 typeset -g ASSUME_YES=0
 typeset -g VERBOSE=0
+typeset -g UPDATE=0
+typeset -g DRY_RUN_EXPLICIT=0
+typeset -g UPDATE_METHOD="auto"
+typeset -g CHANNEL="auto"
+typeset -g BREW_BIN="${BREW_BIN:-brew}"
+typeset -g BREW_CASK=""
+typeset -g BREW_APPDIR="${BREW_APPDIR:-/Applications}"
+typeset -g DIRECT_ARCH="auto"
+typeset -g DIRECT_URL=""
+typeset -g DIRECT_TARGET=""
 typeset -g APP_ARG=""
 typeset -g BACKUP_DIR=""
 typeset -g BACKUP_ROOT=""
@@ -42,13 +62,32 @@ Options:
                       Default: auto-detect ./Contents, ./Resources/app, etc.
   --apply             Actually modify files. Default: dry run.
   --dry-run           Print actions only (default).
+  --update            Update first, then debloat.
+                      auto: Insider -> official direct download,
+                            stable  -> Homebrew stable cask.
+                      Implies --apply unless --dry-run is also given.
+  --update-method auto|brew|direct
+                      Force one update path. Default: auto.
+  --channel auto|insider|stable
+                      Target channel. Default: detect from app/install.
+  --cask NAME         Homebrew cask for the brew path. Default is the
+                      standard visual-studio-code. Use
+                      visual-studio-code@insiders only if you explicitly
+                      want Insider via brew.
+  --brew PATH         Homebrew binary (default: brew).
+  --direct-arch auto|arm64|x64|universal
+                      Official download architecture (default: auto).
+  --direct-url URL    Override the official download URL.
   --aggressive        Also remove optional AI-adjacent assets (Mermaid
                       extension, AI welcome art) and prune AI CSS.
   --prune-css         Prune AI-only rules from workbench.desktop.main.css.
   --no-product-patch  Do not edit product.json.
   --backup DIR        Move removed files and copy modified metadata to DIR.
                       DIR must be outside the app bundle.
-  --resign            Ad-hoc codesign the .app after changes (macOS only).
+  --resign            Ad-hoc codesign after changes (default on macOS).
+  --no-resign         Skip codesign. The modified app usually will not
+                      launch until you sign it yourself. Use this if you
+                      prefer to preserve auto-update handling.
   --yes               Do not ask for confirmation.
   --verbose           Print extra information.
   -h, --help          Show this help.
@@ -57,7 +96,12 @@ Examples:
   $SCRIPT_NAME                       # dry run on ./Contents
   $SCRIPT_NAME --app /Applications/Code.app
   $SCRIPT_NAME --app /Applications/Code.app --apply --backup ~/vscode-backup
-  $SCRIPT_NAME --app /Applications/Code.app --apply --aggressive --resign
+  $SCRIPT_NAME --app /Applications/Code.app --apply --no-resign
+  $SCRIPT_NAME --app /Applications/Code.app --apply --aggressive
+  $SCRIPT_NAME --update --backup ~/vscode-backup
+  $SCRIPT_NAME --update --cask visual-studio-code@insiders
+  $SCRIPT_NAME --update --update-method direct --channel stable
+  $SCRIPT_NAME --update --dry-run
 EOF
 }
 
@@ -171,7 +215,47 @@ while (( $# )); do
       shift 2
       ;;
     --apply)          APPLY=1; shift ;;
-    --dry-run)        APPLY=0; shift ;;
+    --dry-run)        APPLY=0; DRY_RUN_EXPLICIT=1; shift ;;
+    --update)         UPDATE=1; shift ;;
+    --update-method)
+      [[ $# -ge 2 ]] || die "--update-method requires auto|brew|direct"
+      case "$2" in
+        auto|brew|direct) UPDATE_METHOD="$2" ;;
+        *) die "invalid --update-method: $2 (auto|brew|direct)" ;;
+      esac
+      shift 2
+      ;;
+    --channel)
+      [[ $# -ge 2 ]] || die "--channel requires auto|insider|stable"
+      case "$2" in
+        auto|insider|stable) CHANNEL="$2" ;;
+        *) die "invalid --channel: $2 (auto|insider|stable)" ;;
+      esac
+      shift 2
+      ;;
+    --direct-arch)
+      [[ $# -ge 2 ]] || die "--direct-arch requires auto|arm64|x64|universal"
+      case "$2" in
+        auto|arm64|x64|universal) DIRECT_ARCH="$2" ;;
+        *) die "invalid --direct-arch: $2 (auto|arm64|x64|universal)" ;;
+      esac
+      shift 2
+      ;;
+    --direct-url)
+      [[ $# -ge 2 ]] || die "--direct-url requires a URL"
+      DIRECT_URL="$2"
+      shift 2
+      ;;
+    --cask)
+      [[ $# -ge 2 ]] || die "--cask requires a name"
+      BREW_CASK="$2"
+      shift 2
+      ;;
+    --brew)
+      [[ $# -ge 2 ]] || die "--brew requires a path"
+      BREW_BIN="$2"
+      shift 2
+      ;;
     --aggressive)     AGGRESSIVE=1; PRUNE_CSS=1; shift ;;
     --prune-css)      PRUNE_CSS=1; shift ;;
     --no-product-patch) PATCH_PRODUCT=0; shift ;;
@@ -181,6 +265,8 @@ while (( $# )); do
       shift 2
       ;;
     --resign)         RESIGN=1; shift ;;
+    --no-resign|--skip-resign)
+                      RESIGN=0; shift ;;
     --yes)            ASSUME_YES=1; shift ;;
     --verbose)        VERBOSE=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -188,6 +274,330 @@ while (( $# )); do
     *)                die "unknown option: $1 (try --help)" ;;
   esac
 done
+
+if (( UPDATE && ! DRY_RUN_EXPLICIT )); then
+  APPLY=1
+fi
+
+# ---------------------------------------------------------------------------
+# Update helpers
+# ---------------------------------------------------------------------------
+channel_from_app() {
+  local app="${1:-}"
+  local prod=""
+  if [[ -f "$app/Contents/Resources/app/product.json" ]]; then
+    prod="$app/Contents/Resources/app/product.json"
+  elif [[ -f "$app/Resources/app/product.json" ]]; then
+    prod="$app/Resources/app/product.json"
+  elif [[ -f "$app/product.json" ]]; then
+    prod="$app/product.json"
+  fi
+
+  if [[ -n "$prod" ]] && command -v python3 >/dev/null 2>&1; then
+    local quality
+    quality=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quality",""))' "$prod" 2>/dev/null)
+    case "$quality" in
+      insider|stable) print -r -- "$quality"; return 0 ;;
+    esac
+  fi
+
+  case "$app" in
+    *[Ii]nsiders*) print -r -- 'insider' ;;
+    *)             print -r -- 'stable' ;;
+  esac
+}
+
+detect_installed_channel() {
+  if [[ -d "$BREW_APPDIR/Visual Studio Code - Insiders.app" \
+     || -d "$BREW_APPDIR/Code - Insiders.app" ]]; then
+    print -r -- 'insider'
+    return 0
+  fi
+  if [[ -d "$BREW_APPDIR/Visual Studio Code.app" ]]; then
+    print -r -- 'stable'
+    return 0
+  fi
+  return 1
+}
+
+resolve_channel() {
+  local app="${1:-}"
+  if [[ "$CHANNEL" != 'auto' ]]; then
+    print -r -- "$CHANNEL"
+    return 0
+  fi
+  if [[ -n "$app" ]]; then
+    channel_from_app "$app"
+    return 0
+  fi
+  if detect_installed_channel; then
+    return 0
+  fi
+  # The package in this workspace is Insiders; keep that as the fallback.
+  print -r -- 'insider'
+}
+
+resolve_update_method() {
+  if [[ "$UPDATE_METHOD" != 'auto' ]]; then
+    print -r -- "$UPDATE_METHOD"
+    return 0
+  fi
+  if [[ -n "$BREW_CASK" ]]; then
+    print -r -- 'brew'
+    return 0
+  fi
+  if [[ "$CHANNEL" == 'insider' ]]; then
+    print -r -- 'direct'
+  else
+    print -r -- 'brew'
+  fi
+}
+
+resolve_cask() {
+  # The brew path is standard by default.  Use --cask
+  # visual-studio-code@insiders when Insider-via-brew is explicitly wanted.
+  if [[ -n "$BREW_CASK" ]]; then
+    print -r -- "$BREW_CASK"
+  else
+    print -r -- 'visual-studio-code'
+  fi
+}
+
+find_brew_app() {
+  local cask="$1"
+  local -a candidates
+  if [[ "$cask" == *insiders* ]]; then
+    candidates=(
+      "$BREW_APPDIR/Visual Studio Code - Insiders.app"
+      "$BREW_APPDIR/Code - Insiders.app"
+      "$BREW_APPDIR/Visual Studio Code.app"
+    )
+  else
+    candidates=(
+      "$BREW_APPDIR/Visual Studio Code.app"
+      "$BREW_APPDIR/Visual Studio Code - Insiders.app"
+      "$BREW_APPDIR/Code - Insiders.app"
+    )
+  fi
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "$candidate/Contents/Resources/app" ]]; then
+      print -r -- "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_app_path() {
+  local candidate="${1:-}"
+  [[ -n "$candidate" ]] || return 1
+  [[ -d "$candidate/Contents/Resources/app" ]] && return 0
+  [[ -d "$candidate/Resources/app" ]] && return 0
+  [[ -f "$candidate/product.json" && -d "$candidate/out" ]] && return 0
+  return 1
+}
+
+app_bundle_from_path() {
+  local candidate="${1:-}"
+  [[ -n "$candidate" ]] || return 1
+  if [[ -d "$candidate/Contents/Resources/app" ]]; then
+    print -r -- "$candidate"
+    return 0
+  fi
+  if [[ -d "$candidate/Resources/app" ]]; then
+    print -r -- "${candidate:h}"
+    return 0
+  fi
+  if [[ -f "$candidate/product.json" && -d "$candidate/out" ]]; then
+    print -r -- "${candidate:h:h:h}"
+    return 0
+  fi
+  return 1
+}
+
+default_app_bundle() {
+  if [[ "${1:-}" == 'insider' ]]; then
+    print -r -- "$BREW_APPDIR/Visual Studio Code - Insiders.app"
+  else
+    print -r -- "$BREW_APPDIR/Visual Studio Code.app"
+  fi
+}
+
+direct_target_bundle() {
+  local target=""
+  if [[ -n "$APP_ARG" ]]; then
+    if target=$(app_bundle_from_path "$APP_ARG"); then
+      print -r -- "$target"
+      return 0
+    fi
+    if [[ "$APP_ARG" == *.app ]]; then
+      print -r -- "$APP_ARG"
+      return 0
+    fi
+  fi
+  default_app_bundle "$CHANNEL"
+}
+
+direct_platform() {
+  case "$DIRECT_ARCH" in
+    auto)
+      case "$(uname -m)" in
+        arm64|aarch64) print -r -- 'darwin-arm64' ;;
+        x86_64|amd64)  print -r -- 'darwin' ;;
+        *)             print -r -- 'darwin-universal' ;;
+      esac
+      ;;
+    arm64)              print -r -- 'darwin-arm64' ;;
+    x64)                print -r -- 'darwin' ;;
+    universal)          print -r -- 'darwin-universal' ;;
+    *)                  die "invalid --direct-arch: $DIRECT_ARCH" ;;
+  esac
+}
+
+run_brew_update() {
+  local brew_bin="$1"
+  local cask="$2"
+  if ! command -v "$brew_bin" >/dev/null 2>&1; then
+    die "Homebrew binary not found: $brew_bin"
+  fi
+  info "Homebrew: $brew_bin install --cask $cask --force"
+  "$brew_bin" install --cask "$cask" --force \
+    || die "Homebrew install failed: $cask"
+}
+
+run_direct_update() {
+  local channel="$1"
+  local target="$2"
+  local quality='insider'
+  [[ "$channel" == 'stable' ]] && quality='stable'
+
+  local platform
+  platform=$(direct_platform) || die "cannot resolve direct download architecture"
+  local url="${DIRECT_URL:-https://update.code.visualstudio.com/latest/$platform/$quality}"
+
+  command -v curl >/dev/null 2>&1 || die "curl not found"
+  command -v unzip >/dev/null 2>&1 || die "unzip not found"
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/vscode-debloat.XXXXXX") \
+    || die "cannot create temporary directory"
+
+  info "Official download: $url"
+  if ! curl -fL --retry 3 --retry-delay 2 --progress-bar \
+      -o "$tmp/VSCode.zip" "$url"; then
+    rm -rf "$tmp"
+    die "official download failed"
+  fi
+
+  if ! unzip -q "$tmp/VSCode.zip" -d "$tmp/unpacked"; then
+    rm -rf "$tmp"
+    die "cannot unzip official build"
+  fi
+
+  local -a apps
+  apps=("$tmp/unpacked"/**/*.app(N))
+  local new_app=""
+  local candidate
+  for candidate in "${apps[@]}"; do
+    if [[ -f "$candidate/Contents/Resources/app/product.json" \
+       && -f "$candidate/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js" ]]; then
+      new_app="$candidate"
+      break
+    fi
+  done
+
+  if [[ -z "$new_app" ]]; then
+    rm -rf "$tmp"
+    die "downloaded zip does not contain a VS Code app"
+  fi
+
+  if [[ "$target" != *.app || "$target" == '/' ]]; then
+    rm -rf "$tmp"
+    die "invalid install target: $target"
+  fi
+
+  info "Installing: $target"
+  mkdir -p "${target:h}" || { rm -rf "$tmp"; die "cannot create target directory"; }
+
+  # Stage the new bundle before removing the old one.
+  local staging="${target}.debloat-new-$$"
+  rm -rf "$staging"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "$new_app" "$staging" || {
+      rm -rf "$staging" "$tmp"
+      die "cannot stage new app"
+    }
+  else
+    cp -a "$new_app" "$staging" || {
+      rm -rf "$staging" "$tmp"
+      die "cannot stage new app"
+    }
+  fi
+
+  rm -rf "$target" || { rm -rf "$staging" "$tmp"; die "cannot remove old app"; }
+  mv "$staging" "$target" || { rm -rf "$tmp"; die "cannot move new app into place"; }
+
+  if command -v xattr >/dev/null 2>&1; then
+    xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+  fi
+
+  rm -rf "$tmp"
+  APP_ARG="$target"
+}
+
+# ---------------------------------------------------------------------------
+# Optional update
+# ---------------------------------------------------------------------------
+if (( UPDATE )); then
+  CHANNEL=$(resolve_channel "$APP_ARG")
+  UPDATE_METHOD=$(resolve_update_method)
+
+  if [[ "$UPDATE_METHOD" == 'direct' && -n "$BREW_CASK" ]]; then
+    die "--cask cannot be combined with --update-method direct"
+  fi
+
+  if [[ "$UPDATE_METHOD" == 'brew' ]]; then
+    BREW_CASK=$(resolve_cask)
+    if [[ "$CHANNEL" == 'insider' && "$BREW_CASK" != *insiders* ]]; then
+      warn "brew path installs the standard cask; use --cask visual-studio-code@insiders for Insider via brew"
+    fi
+    if (( APPLY )); then
+      run_brew_update "$BREW_BIN" "$BREW_CASK"
+    else
+      info "would run: $BREW_BIN install --cask $BREW_CASK --force"
+    fi
+
+    if ! BREW_APP=$(find_brew_app "$BREW_CASK"); then
+      if (( APPLY )); then
+        die "cannot locate the app after Homebrew update; pass --app"
+      fi
+      info "no installed app found; showing update plan only"
+      exit 0
+    fi
+    if [[ -n "$APP_ARG" ]] && [[ "$APP_ARG" != "$BREW_APP" ]]; then
+      warn "updated app is $BREW_APP (was $APP_ARG)"
+    fi
+    APP_ARG="$BREW_APP"
+  else
+    DIRECT_TARGET=$(direct_target_bundle)
+    if (( APPLY )); then
+      run_direct_update "$CHANNEL" "$DIRECT_TARGET"
+    else
+      direct_platform_name=$(direct_platform)
+      direct_quality='insider'
+      [[ "$CHANNEL" == 'stable' ]] && direct_quality='stable'
+      direct_url="${DIRECT_URL:-https://update.code.visualstudio.com/latest/$direct_platform_name/$direct_quality}"
+      info "would run: curl -fL $direct_url -o VSCode.zip"
+      info "would install: $DIRECT_TARGET"
+      if ! is_app_path "$DIRECT_TARGET"; then
+        info "target not installed; showing update plan only"
+        exit 0
+      fi
+      APP_ARG="$DIRECT_TARGET"
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Locate the app
@@ -262,7 +672,7 @@ if (( APPLY && ! ASSUME_YES )); then
   fi
 fi
 
-if (( APPLY && -z "$BACKUP_ROOT" )); then
+if (( APPLY )) && [[ -z "$BACKUP_ROOT" ]]; then
   warn "no --backup given; deletions are permanent (keep the original archive)"
 fi
 
@@ -735,19 +1145,24 @@ if (( APPLY )); then
 
   if (( RESIGN )); then
     if [[ "$(uname -s)" != "Darwin" ]]; then
-      warn "--resign is only useful on macOS; skipped"
+      warn "codesign is only available on macOS; skipped"
     elif [[ "${APP_BUNDLE:e}" != "app" ]]; then
       warn "could not locate a .app bundle around $CONTENTS; skipped codesign"
     elif ! command -v codesign >/dev/null 2>&1; then
       warn "codesign not found; skipped"
     else
       info "ad-hoc signing: $APP_BUNDLE"
-      codesign --force --deep --sign - "$APP_BUNDLE" \
-        || warn "codesign failed; the app may need manual signing"
+      if codesign --force --deep --sign - "$APP_BUNDLE"; then
+        info "note: ad-hoc signing may break VS Code auto-update."
+      else
+        warn "codesign failed; the app may need manual signing"
+      fi
     fi
   else
-    info "note: the existing code signature is now invalid."
-    info "      On macOS, re-sign with: codesign --force --deep --sign - \"$APP_BUNDLE\""
+    info "ad-hoc signing skipped (--no-resign)."
+    info "the existing code signature is invalid; the app usually will not"
+    info "launch until you sign it yourself:"
+    info "  codesign --force --deep --sign - \"$APP_BUNDLE\""
   fi
 else
   info "dry run: would reclaim about $(human_kb "$TOTAL_KB")"

@@ -174,18 +174,33 @@ Contents/                          ~1.5 GiB
 # 1. 先干跑，确认清单和大小
 ./debloat-vscode.zsh --app /Applications/Code.app
 
-# 2. 实际精简（先备份被删除/修改的文件）
+# 2. 更新 + 精简（默认签名）
+#    auto: Insider -> 官服直接下载；stable -> Homebrew 标准版
+./debloat-vscode.zsh \
+  --update \
+  --backup ~/vscode-debloat-backup
+
+# 2b. 实际精简已有安装（先备份被删除/修改的文件）
 ./debloat-vscode.zsh \
   --app /Applications/Code.app \
   --apply \
   --backup ~/vscode-debloat-backup
 
+# 2c. 强制指定更新通道/方式
+./debloat-vscode.zsh --update --update-method direct --channel stable
+./debloat-vscode.zsh --update --update-method brew --cask visual-studio-code@insiders
+
 # 3. 更激进：额外删除 Mermaid、AI 欢迎图，并裁剪 AI CSS
+#    默认会在最后做 ad-hoc 签名，否则 macOS 通常打不开
 ./debloat-vscode.zsh \
   --app /Applications/Code.app \
   --apply --aggressive \
-  --backup ~/vscode-debloat-backup \
-  --resign
+  --backup ~/vscode-debloat-backup
+
+# 4. 明确不签名（保留自动更新可能性；但需要你自己解决启动签名）
+./debloat-vscode.zsh \
+  --app /Applications/Code.app \
+  --apply --no-resign
 ```
 
 选项：
@@ -195,15 +210,102 @@ Contents/                          ~1.5 GiB
 - `--aggressive`：额外删除 Mermaid 扩展、AI 欢迎页插画，并启用 CSS 裁剪。
 - `--prune-css`：只裁剪 AI CSS，不启用其他 aggressive 项。
 - `--no-product-patch`：不改 `product.json`。
-- `--resign`：macOS 上用 ad-hoc 签名重新签 `.app`。
+- `--update`：先更新，再自动 debloat；默认隐含 `--apply`，配合 `--dry-run` 只预览。
+- `--update-method auto|brew|direct`：强制更新方式；默认 `auto`。
+- `--channel auto|insider|stable`：目标通道；默认从 `--app` 或已安装 app 判断。
+- `--cask NAME`：brew 路径的 cask，默认标准版 `visual-studio-code`。
+- `--brew PATH`：brew 可执行文件，默认 `brew`。
+- `--direct-arch auto|arm64|x64|universal`：官服直下的架构，默认 `auto`。
+- `--direct-url URL`：完全覆盖官服下载 URL（可用于镜像/测试）。
+- `--resign`：macOS 上用 ad-hoc 签名重新签 `.app`；**这是默认行为**。
+- `--no-resign` / `--skip-resign`：跳过签名。改过的 app 通常需要自己签名后才能启动；适合你准备自行处理签名、或更在意自动更新链路的场景。
 - `--yes`：非交互确认。
+
+## 自动更新（--update）
+
+默认 ad-hoc 签名会破坏 VS Code 自带自动更新链路，所以脚本提供“自己更新自己”的路径。`--update` 默认按通道选择方式：
+
+| 通道 | 默认更新方式 | 说明 |
+|---|---|---|
+| Insider | **官服直下** | Homebrew 的 insider cask 有时滞后；直接从 `update.code.visualstudio.com` 下载最新 Insider |
+| stable | **Homebrew 标准版** | `brew install --cask visual-studio-code --force`，默认走标准版 |
+
+### 官服直下（Insider 默认）
+
+```zsh
+./debloat-vscode.zsh --update --backup ~/vscode-debloat-backup
+```
+
+实际下载地址按架构和通道生成：
+
+```text
+https://update.code.visualstudio.com/latest/<platform>/<quality>
+```
+
+- Apple Silicon：`darwin-arm64`
+- Intel：`darwin`（x64）
+- Universal：`darwin-universal`
+- quality：`insider` / `stable`
+
+例如当前 Apple Silicon + Insider：
+
+```text
+https://update.code.visualstudio.com/latest/darwin-arm64/insider
+```
+
+流程：
+
+1. `curl -fL --retry 3` 下载官方 zip 到临时目录；
+2. `unzip` 并校验 `Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js`；
+3. 先把新 app 复制到同目录的 staging 路径；
+4. 删除旧 app，再把 staging `mv` 到目标路径；
+5. 清理 `com.apple.quarantine`；
+6. 对目标 app 执行 debloat，最后默认 ad-hoc 签名。
+
+默认安装路径：
+
+- Insider：`/Applications/Visual Studio Code - Insiders.app`
+- stable：`/Applications/Visual Studio Code.app`
+- 自定义路径可用 `--app` 指定；自定义 appdir 可设 `BREW_APPDIR`。
+- 下载 URL 可用 `--direct-url` 覆盖；架构可用 `--direct-arch` 覆盖。
+- 官服直下需要 `curl` / `unzip`，arm64 包约 350 MB；网络受限时可用 `--direct-url` 指向镜像。
+- 若没有写 `/Applications` 的权限，用 `--app` 指到可写路径，或自行提升权限。
+
+### Homebrew（stable 默认）
+
+```zsh
+# stable：标准版 cask
+./debloat-vscode.zsh --update --channel stable --backup ~/vscode-debloat-backup
+
+# 明确让 Insider 也走 brew（需要显式 cask）
+./debloat-vscode.zsh --update --update-method brew \
+  --cask visual-studio-code@insiders
+```
+
+实际执行：
+
+```zsh
+brew install --cask visual-studio-code --force
+```
+
+- brew 路径默认使用**标准版** `visual-studio-code`，对应你给的 `brew install visual-studio-code --force`。
+- `--force` 是必要的：已安装 cask 时，普通 `brew install` 不会替换现有 app。
+- 若要显式让 Insider 走 brew，用 `--cask visual-studio-code@insiders`，否则脚本会提示 brew 路径装的是标准版。
+- brew 成功后，脚本会在 `BREW_APPDIR`（默认 `/Applications`）下定位新 app，再做 debloat。
+
+### 其他行为
+
+- `--update` 默认隐含 `--apply`；若同时给 `--dry-run`，只打印更新命令和清理清单，不执行任何变更。
+- 如果目标 app 尚未安装，`--update --dry-run` 只显示更新计划并结束。
+- 更新后默认仍会 ad-hoc 签名。这样 VS Code 自更新会失效，但下一次再跑 `--update` 即可完成“更新 + 去 AI + 重签”的闭环。
 
 ## 风险与注意事项
 
-1. **代码签名会失效**。任何文件删除/修改都会破坏原签名。macOS 上建议加 `--resign`，或手动：
+1. **代码签名与自动更新**。任何文件删除/修改都会破坏原签名。脚本默认会用 ad-hoc 签名让 app 能打开：
    ```zsh
    codesign --force --deep --sign - "/Applications/Code.app"
    ```
+   但 ad-hoc 签名会破坏 VS Code 的自动更新链路。若更看重自动更新，或准备自己签名，使用 `--no-resign`；代价是改过的 app 通常无法直接启动，需要你另行签名。
 2. **先在副本上试**。可以复制 `.app` 后对副本运行，确认能启动再处理正式安装。
 3. **`--aggressive` 会失去 Mermaid 预览**；默认模式保留。
 4. **Agents 窗口、听写/语音、chat pet、Copilot 会不可用**；默认模式不影响普通编辑、终端、Git、语言服务等。
@@ -219,3 +321,5 @@ Contents/                          ~1.5 GiB
 - CSS 裁剪：`2,370,685 -> 1,494,093` 字节（约 856 KiB）。
 - `product.json`：aggressive 模式 51 项变更；默认模式去掉 Copilot/Codex/Foundry 的推荐与 API proposal，但保留 `accessSKUs`。
 - asar：脚本前后 hash 不变；与 `Info.plist` 的对比会单独报告。
+- 更新逻辑：用假 `brew` 测试，`--update --dry-run` 不调用 brew；brew 路径默认 `install --cask visual-studio-code --force`；`--cask visual-studio-code@insiders` 可覆盖；brew 失败中止、缺少 brew 报错均已验证。
+- 官服直下：用本地 `file://` zip 模拟官方包，验证 `curl` → `unzip` → staging → 替换 app → 继续 debloat 的完整流程；Insider 默认生成 `darwin-arm64` 下载 URL。
